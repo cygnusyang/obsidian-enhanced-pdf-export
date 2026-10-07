@@ -64,13 +64,14 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
   }
 
   async exportFile(file, overrides = {}) {
+    const sessionDir = this.createTempSessionDir();
     try {
       new Notice(`Exporting PDF: ${file.basename}`);
       const markdown = await this.app.vault.read(file);
       const parsed = this.parseFrontmatter(markdown);
-      const rendered = await this.renderMarkdown(file, parsed.body);
+      const rendered = await this.renderMarkdown(file, parsed.body, sessionDir);
       const html = this.buildPrintableHtml(file, rendered, parsed.meta);
-      const pdfPath = await this.writePdf(file, html, overrides);
+      const pdfPath = await this.writePdf(file, html, overrides, sessionDir);
       new Notice(`PDF exported: ${pdfPath}`);
       if (overrides.openAfterExport ?? this.settings.openAfterExport) {
         this.openPath(pdfPath);
@@ -78,10 +79,12 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
     } catch (error) {
       console.error("Enhanced PDF Export failed", error);
       new Notice(`PDF export failed: ${error.message || error}`);
+    } finally {
+      this.removeTempDir(sessionDir);
     }
   }
 
-  async renderMarkdown(file, markdown) {
+  async renderMarkdown(file, markdown, sessionDir) {
     const root = document.createElement("div");
     root.className = "markdown-reading-view enhanced-pdf-export-render-root";
     const content = root.createDiv({ cls: "markdown-preview-view markdown-rendered" });
@@ -91,6 +94,7 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
       await MarkdownRenderer.render(this.app, protectedMarkdown.markdown, content, file.path, this);
       this.restoreRawSvgBlocks(content, protectedMarkdown.blocks);
       await this.waitForRenderSettled(content);
+      await this.localizeImages(content, file.path, sessionDir);
       this.inlineSvgDimensions(content);
       return content.innerHTML;
     } finally {
@@ -168,6 +172,56 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
       }, timeoutMs);
       observer.observe(container, { childList: true, subtree: true });
     });
+  }
+
+  async localizeImages(container, sourcePath, sessionDir) {
+    // Copy each image into the temp session dir and point <img> at it with a
+    // relative path. Base64 data URIs are not an option: Chromium rejects any
+    // data: URL over ~2MB, which would silently drop large images.
+    const fs = window.require("fs");
+    const path = window.require("path");
+    let index = 0;
+    for (const img of Array.from(container.querySelectorAll("img"))) {
+      const src = img.getAttribute("src") || "";
+      if (!src || /^(data|https?|blob):/.test(src)) continue;
+      try {
+        const resourceUrl = this.resolveResourceUrl(src, sourcePath);
+        const response = await fetch(resourceUrl);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const fileName = `image-${++index}${this.extensionForMime(response.headers.get("content-type") || "")}`;
+        fs.writeFileSync(path.join(sessionDir, fileName), bytes);
+        img.setAttribute("src", fileName);
+      } catch (error) {
+        console.warn("Enhanced PDF Export: could not localize image, keeping original src", src, error);
+      }
+    }
+  }
+
+  resolveResourceUrl(src, sourcePath) {
+    if (/^(app|https?|file|blob):/.test(src)) return src;
+    // Raw <img> tags keep their relative path; resolve it to a vault resource URL.
+    let linkpath = src;
+    try {
+      linkpath = decodeURIComponent(src);
+    } catch (_) {}
+    const target = this.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath);
+    if (target instanceof TFile) return this.app.vault.getResourcePath(target);
+    return src;
+  }
+
+  extensionForMime(mime) {
+    const type = (mime || "").split(";")[0].trim().toLowerCase();
+    const map = {
+      "image/png": ".png",
+      "image/jpeg": ".jpg",
+      "image/gif": ".gif",
+      "image/svg+xml": ".svg",
+      "image/webp": ".webp",
+      "image/bmp": ".bmp",
+      "image/avif": ".avif",
+    };
+    return map[type] || ".png";
   }
 
   inlineSvgDimensions(container) {
@@ -426,16 +480,18 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
     return `<nav class="pdf-export-toc"><h2>目录</h2><ol>${items}</ol></nav>`;
   }
 
-  async writePdf(file, html, overrides = {}) {
+  async writePdf(file, html, overrides = {}, sessionDir) {
     const electron = this.getElectron();
     const outputPath = this.buildOutputPath(file);
-    const htmlUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 
     const BrowserWindow = electron.BrowserWindow || electron.remote?.BrowserWindow;
     if (!BrowserWindow) {
       throw new Error("Electron BrowserWindow is not available in this Obsidian environment.");
     }
 
+    // Load from a temp file instead of a data: URL — data: URLs have an opaque
+    // origin (breaking image/resource resolution) and a ~2MB navigation cap.
+    const tempPath = this.writeTempHtmlFile(sessionDir, html);
     const win = new BrowserWindow({
       show: false,
       width: 1100,
@@ -448,7 +504,7 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
     });
 
     try {
-      await win.loadURL(htmlUrl);
+      await win.loadFile(tempPath);
       await win.webContents.executeJavaScript(`
         Promise.resolve(document.fonts && document.fonts.ready)
           .catch(function () {})
@@ -464,9 +520,14 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
           textLength: (document.body.innerText || "").trim().length,
           svgCount: document.querySelectorAll("svg").length,
           imageCount: document.querySelectorAll("img").length,
+          brokenImageCount: Array.from(document.querySelectorAll("img"))
+            .filter(function (img) { return !img.complete || img.naturalWidth === 0; }).length,
           bodyHtmlLength: document.body.innerHTML.length
         });
       `);
+      if (contentStats.brokenImageCount) {
+        console.warn(`Enhanced PDF Export: ${contentStats.brokenImageCount} image(s) failed to load before printing`);
+      }
       if (!contentStats.textLength && !contentStats.svgCount && !contentStats.imageCount) {
         throw new Error(`Printable HTML is empty before PDF export. bodyHtmlLength=${contentStats.bodyHtmlLength}`);
       }
@@ -486,6 +547,28 @@ module.exports = class EnhancedPdfExportPlugin extends Plugin {
     } finally {
       win.close();
     }
+  }
+
+  createTempSessionDir() {
+    const fs = window.require("fs");
+    const os = window.require("os");
+    const path = window.require("path");
+    const dir = path.join(os.tmpdir(), "enhanced-pdf-export", `export-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  writeTempHtmlFile(sessionDir, html) {
+    const path = window.require("path");
+    const filePath = path.join(sessionDir, "index.html");
+    window.require("fs").writeFileSync(filePath, html, "utf-8");
+    return filePath;
+  }
+
+  removeTempDir(dir) {
+    try {
+      window.require("fs").rmSync(dir, { recursive: true, force: true });
+    } catch (_) {}
   }
 
   buildOutputPath(file) {
